@@ -45,7 +45,11 @@ export async function requireAuth(
     return;
   }
 
-  // 2. Otherwise verify Firebase ID token
+  // 2. Otherwise verify Firebase ID token (when Firebase Admin is configured)
+  if (!adminAuth) {
+    res.status(401).json({ error: 'Unauthorized: Invalid local session token' });
+    return;
+  }
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     req.user = {

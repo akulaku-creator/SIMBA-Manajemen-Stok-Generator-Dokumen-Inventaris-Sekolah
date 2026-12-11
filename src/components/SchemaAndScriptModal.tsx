@@ -19,7 +19,7 @@ interface Props {
 
 export const SchemaAndScriptModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const [activeTab, setActiveTab] = useState<'sql' | 'sql_sec' | 'gas' | 'sheets' | 'html'>('sql_sec');
-  const [sqlDialect, setSqlDialect] = useState<'pg' | 'mysql'>('pg');
+  const [sqlDialect, setSqlDialect] = useState<'sqlite' | 'pg' | 'mysql'>('sqlite');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   if (!isOpen) return null;
@@ -156,9 +156,117 @@ CREATE TABLE transaksi_penerimaan_detail (
 
 -- ==============================================================================
 -- PENGAMANAN STOK & AUDIT TRIGGER: Gunakan Tab "Keamanan SQL (SP & Audit)"
--- untuk skrip Stored Procedure transaksi resmi, Trigger Anti-Manipulasi Stok,
--- serta Audit Trigger level database (PostgreSQL & MySQL 8.0+).
+-- untuk skrip Stored Procedure / Transaksi Atomik, Trigger Anti-Manipulasi Stok,
+-- serta Audit Trigger level database (SQLite 3 Node 26, PostgreSQL & MySQL 8.0+).
 -- ==============================================================================`;
+
+  const sqlSecuritySqliteCode = `-- ==============================================================================
+-- SKRIP BASIS DATA & KEAMANAN SIMBA (SQLITE 3 / NODE.JS 26 NATIVE node:sqlite)
+-- File: sql/simba_sqlite_security.sql
+--   1. Mode WAL (Write-Ahead Logging) + Foreign Key Enforcement
+--   2. Tabel Guard Transaksi (_tx_guard) & Trigger Anti-Manipulasi Stok Manual
+--   3. Tabel Audit Permanen (db_audit_logs) + Proteksi Append-Only
+--   4. Audit Trigger Otomatis pada Seluruh Tabel Utama (INSERT / UPDATE / DELETE)
+-- ==============================================================================
+
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS _tx_guard (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    allow_stock_mutation INTEGER NOT NULL DEFAULT 0,
+    tx_actor TEXT
+);
+INSERT OR IGNORE INTO _tx_guard (id, allow_stock_mutation, tx_actor) VALUES (1, 0, NULL);
+
+CREATE TABLE IF NOT EXISTS db_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
+    record_pk TEXT,
+    old_data TEXT,
+    new_data TEXT,
+    changed_fields TEXT,
+    db_user TEXT NOT NULL DEFAULT 'sqlite',
+    app_actor TEXT,
+    client_addr TEXT DEFAULT 'local',
+    executed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Proteksi Append-Only pada tabel audit
+CREATE TRIGGER IF NOT EXISTS trg_protect_db_audit_logs_upd
+BEFORE UPDATE ON db_audit_logs
+BEGIN
+    SELECT RAISE(ABORT, 'AKSES DITOLAK: Catatan audit database (db_audit_logs) bersifat permanen dan tidak boleh diubah.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_protect_db_audit_logs_del
+BEFORE DELETE ON db_audit_logs
+BEGIN
+    SELECT RAISE(ABORT, 'AKSES DITOLAK: Catatan audit database (db_audit_logs) bersifat permanen dan tidak boleh dihapus.');
+END;
+
+-- Trigger Anti-Manipulasi Stok Manual pada master_barang
+CREATE TRIGGER IF NOT EXISTS trg_guard_manual_stok_insert
+BEFORE INSERT ON master_barang
+BEGIN
+    SELECT CASE
+        WHEN NEW.stok_awal < 0 OR NEW.stok_saat_ini < 0
+        THEN RAISE(ABORT, 'VALIDASI GAGAL: Nilai stok barang tidak boleh negatif.')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_guard_manual_stok_update
+BEFORE UPDATE ON master_barang
+BEGIN
+    SELECT CASE
+        WHEN NEW.stok_awal < 0 OR NEW.stok_saat_ini < 0
+        THEN RAISE(ABORT, 'VALIDASI GAGAL: Nilai stok barang tidak boleh negatif.')
+        WHEN (NEW.stok_saat_ini <> OLD.stok_saat_ini OR NEW.stok_awal <> OLD.stok_awal)
+             AND COALESCE((SELECT allow_stock_mutation FROM _tx_guard WHERE id = 1), 0) <> 1
+        THEN RAISE(ABORT, 'AKSES DITOLAK: Manipulasi stok secara manual pada master_barang dilarang. Gunakan prosedur transaksi resmi SIMBA.')
+    END;
+END;
+
+-- Audit Trigger Master Barang (INSERT / UPDATE / DELETE)
+CREATE TRIGGER IF NOT EXISTS trg_audit_master_barang_ins
+AFTER INSERT ON master_barang
+BEGIN
+    INSERT INTO db_audit_logs (table_name, operation, record_pk, old_data, new_data, db_user, app_actor)
+    VALUES (
+        'master_barang', 'INSERT', CAST(NEW.id AS TEXT), NULL,
+        json_object('id', NEW.id, 'client_id', NEW.client_id, 'kode_barang', NEW.kode_barang, 'nama_barang', NEW.nama_barang, 'stok_awal', NEW.stok_awal, 'stok_saat_ini', NEW.stok_saat_ini, 'harga_satuan', NEW.harga_satuan),
+        'sqlite', COALESCE((SELECT tx_actor FROM _tx_guard WHERE id = 1), 'sqlite')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_master_barang_upd
+AFTER UPDATE ON master_barang
+BEGIN
+    INSERT INTO db_audit_logs (table_name, operation, record_pk, old_data, new_data, db_user, app_actor)
+    VALUES (
+        'master_barang', 'UPDATE', CAST(NEW.id AS TEXT),
+        json_object('id', OLD.id, 'client_id', OLD.client_id, 'nama_barang', OLD.nama_barang, 'stok_awal', OLD.stok_awal, 'stok_saat_ini', OLD.stok_saat_ini, 'harga_satuan', OLD.harga_satuan),
+        json_object('id', NEW.id, 'client_id', NEW.client_id, 'nama_barang', NEW.nama_barang, 'stok_awal', NEW.stok_awal, 'stok_saat_ini', NEW.stok_saat_ini, 'harga_satuan', NEW.harga_satuan),
+        'sqlite', COALESCE((SELECT tx_actor FROM _tx_guard WHERE id = 1), 'sqlite')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_master_barang_del
+AFTER DELETE ON master_barang
+BEGIN
+    INSERT INTO db_audit_logs (table_name, operation, record_pk, old_data, new_data, db_user, app_actor)
+    VALUES (
+        'master_barang', 'DELETE', CAST(OLD.id AS TEXT),
+        json_object('id', OLD.id, 'client_id', OLD.client_id, 'kode_barang', OLD.kode_barang, 'nama_barang', OLD.nama_barang, 'stok_saat_ini', OLD.stok_saat_ini),
+        NULL, 'sqlite', COALESCE((SELECT tx_actor FROM _tx_guard WHERE id = 1), 'sqlite')
+    );
+END;
+
+-- Catatan: Skrip lengkap termasuk seluruh tabel transaksi, pejabat, pengaturan & redaksi secret
+-- tersedia di berkas proyek: sql/simba_sqlite_security.sql`;
 
   const sqlSecurityPgCode = `-- ==============================================================================
 -- SKRIP PENGAMANAN BASIS DATA SIMBA (POSTGRESQL 14+ / CLOUD SQL)
@@ -1384,7 +1492,16 @@ Jika tidak ada transaksi riil pada bulan bersangkutan untuk kodering tersebut (m
               </span>
 
               {activeTab === 'sql_sec' && (
-                <div className="inline-flex rounded-lg bg-slate-900 border border-slate-700 p-0.5 font-sans">
+                <div className="inline-flex rounded-lg bg-slate-900 border border-slate-700 p-0.5 font-sans flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setSqlDialect('sqlite')}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors ${
+                      sqlDialect === 'sqlite' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    SQLite 3 / Node 26 (Utama)
+                  </button>
                   <button
                     type="button"
                     onClick={() => setSqlDialect('pg')}
@@ -1392,7 +1509,7 @@ Jika tidak ada transaksi riil pada bulan bersangkutan untuk kodering tersebut (m
                       sqlDialect === 'pg' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    PostgreSQL / Cloud SQL
+                    PostgreSQL
                   </button>
                   <button
                     type="button"
@@ -1411,8 +1528,18 @@ Jika tidak ada transaksi riil pada bulan bersangkutan untuk kodering tersebut (m
               {activeTab === 'sql_sec' && (
                 <button
                   onClick={() => {
-                    const code = sqlDialect === 'pg' ? sqlSecurityPgCode : sqlSecurityMysqlCode;
-                    const fname = sqlDialect === 'pg' ? 'simba_postgresql_security.sql' : 'simba_mysql_security.sql';
+                    const code =
+                      sqlDialect === 'sqlite'
+                        ? sqlSecuritySqliteCode
+                        : sqlDialect === 'pg'
+                          ? sqlSecurityPgCode
+                          : sqlSecurityMysqlCode;
+                    const fname =
+                      sqlDialect === 'sqlite'
+                        ? 'simba_sqlite_security.sql'
+                        : sqlDialect === 'pg'
+                          ? 'simba_postgresql_security.sql'
+                          : 'simba_mysql_security.sql';
                     handleDownloadSql(fname, code);
                   }}
                   className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded flex items-center gap-1.5 text-xs font-sans font-semibold transition-colors"
@@ -1425,7 +1552,13 @@ Jika tidak ada transaksi riil pada bulan bersangkutan untuk kodering tersebut (m
               <button
                 onClick={() => {
                   if (activeTab === 'sql_sec') {
-                    handleCopy('sql_sec', sqlDialect === 'pg' ? sqlSecurityPgCode : sqlSecurityMysqlCode);
+                    const code =
+                      sqlDialect === 'sqlite'
+                        ? sqlSecuritySqliteCode
+                        : sqlDialect === 'pg'
+                          ? sqlSecurityPgCode
+                          : sqlSecurityMysqlCode;
+                    handleCopy('sql_sec', code);
                   }
                   if (activeTab === 'sql') handleCopy('sql', sqlCode);
                   if (activeTab === 'gas') handleCopy('gas', gasCode);
@@ -1450,7 +1583,12 @@ Jika tidak ada transaksi riil pada bulan bersangkutan untuk kodering tersebut (m
           </div>
 
           <pre className="whitespace-pre-wrap leading-relaxed text-[11px]">
-            {activeTab === 'sql_sec' && (sqlDialect === 'pg' ? sqlSecurityPgCode : sqlSecurityMysqlCode)}
+            {activeTab === 'sql_sec' &&
+              (sqlDialect === 'sqlite'
+                ? sqlSecuritySqliteCode
+                : sqlDialect === 'pg'
+                  ? sqlSecurityPgCode
+                  : sqlSecurityMysqlCode)}
             {activeTab === 'sql' && sqlCode}
             {activeTab === 'gas' && gasCode}
             {activeTab === 'sheets' && sheetsStructure}

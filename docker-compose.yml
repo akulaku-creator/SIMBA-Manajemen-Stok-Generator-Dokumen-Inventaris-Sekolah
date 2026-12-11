@@ -1,0 +1,28 @@
+services:
+  simba:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: simba-app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SQLITE_DB_PATH: /app/data/simba.db
+      # Opsional: hapus tanda # di bawah jika ingin mengatur passcode admin & secret sesi tetap
+      # SIMBA_ADMIN_PASSCODE: "GantiDenganPasscodeRahasiaAnda"
+      # SIMBA_SESSION_SECRET: "GantiDenganStringAcakMinimal32Karakter"
+    volumes:
+      - simba_sqlite_data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  simba_sqlite_data:
+    driver: local

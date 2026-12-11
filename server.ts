@@ -1,10 +1,9 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { requireAuth, type AuthenticatedRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
-import { isDatabaseConfigured } from './src/db/index.ts';
+import { getSqliteDb, initSqliteDatabase, isDatabaseConfigured } from './src/db/index.ts';
 import {
   ForbiddenError,
   ValidationError,
@@ -20,12 +19,8 @@ import {
   verifyLocalLoginOnServer,
   type SimbaSnapshotPayload,
 } from './src/db/simbaRepository.ts';
-import { ensureDatabaseSecurityObjects } from './src/db/securityProcedures.ts';
 import { signLocalSessionToken } from './src/lib/localSessionToken.ts';
 import { validateNewCredentialStrength } from './src/utils/credentialHelper.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const app = express();
 app.disable('x-powered-by');
@@ -134,6 +129,22 @@ async function resolveActorRoleAndEmail(req: AuthenticatedRequest): Promise<{
     role,
   };
 }
+
+// Healthcheck endpoint for Docker / reverse proxy / LAN monitoring
+app.get('/api/health', (_req: Request, res: Response) => {
+  try {
+    const db = getSqliteDb();
+    const ping = db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
+    if (ping?.ok !== 1) {
+      res.status(503).json({ ok: false, db: 'sqlite' });
+      return;
+    }
+    res.json({ ok: true, db: 'sqlite', status: 'healthy' });
+  } catch (err) {
+    console.error('Healthcheck error:', err);
+    res.status(503).json({ ok: false, db: 'sqlite', error: 'Database unavailable' });
+  }
+});
 
 // Local auth setup status (no secret fields exposed)
 app.get('/api/auth/setup-status', async (_req: Request, res: Response) => {
@@ -343,7 +354,7 @@ app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Resp
   }
 });
 
-// Load full normalized SIMBA snapshot from Cloud SQL PostgreSQL
+// Load full normalized SIMBA snapshot from SQLite
 app.get('/api/simba/bootstrap', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   if (!isDatabaseConfigured()) {
     res.status(503).json({ error: 'Database backend is not configured.' });
@@ -359,7 +370,7 @@ app.get('/api/simba/bootstrap', requireAuth, async (req: AuthenticatedRequest, r
   }
 });
 
-// Synchronize / persist SIMBA state atomically into PostgreSQL with RBAC & Advisory Lock
+// Synchronize / persist SIMBA state atomically into SQLite with RBAC & BEGIN IMMEDIATE lock
 app.post('/api/simba/sync', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   if (!isDatabaseConfigured()) {
     res.status(503).json({ error: 'Database backend is not configured.' });
@@ -502,9 +513,12 @@ app.post('/api/simba/logs', requireAuth, async (req: AuthenticatedRequest, res: 
 async function startServer() {
   if (isDatabaseConfigured()) {
     try {
-      await ensureDatabaseSecurityObjects();
+      const initResult = initSqliteDatabase();
+      console.log(
+        `SQLite ready at ${initResult.dbPath}${initResult.seeded ? ' (initial sample data & standard users seeded)' : ''}`
+      );
     } catch (err) {
-      console.error('Failed to install PostgreSQL security procedures/triggers:', err);
+      console.error('Failed to initialize SQLite database:', err);
     }
   }
   if (process.env.NODE_ENV !== 'production') {
@@ -515,7 +529,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

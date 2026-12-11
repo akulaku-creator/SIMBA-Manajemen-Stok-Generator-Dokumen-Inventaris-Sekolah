@@ -1,40 +1,54 @@
-import { db, users } from './index.ts';
-import { eq } from 'drizzle-orm';
+import { getSqliteDb } from './index.ts';
 
 const INITIAL_ADMIN_EMAIL = 'rifqi.far@gmail.com';
 
-export async function getOrCreateUser(uid: string, email: string) {
+export interface DbUserRecord {
+  id: number;
+  uid: string;
+  email: string;
+  role: string;
+  createdAt: string;
+}
+
+export async function getOrCreateUser(uid: string, email: string): Promise<DbUserRecord> {
   try {
+    const db = getSqliteDb();
     const normalizedEmail = (email || '').trim().toLowerCase();
     const isInitialAdmin = normalizedEmail === INITIAL_ADMIN_EMAIL.toLowerCase();
 
-    const [existing] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    const existing = db
+      .prepare('SELECT id, uid, email, role, created_at AS createdAt FROM users WHERE uid = ? LIMIT 1')
+      .get(uid) as unknown as DbUserRecord | undefined;
+
     if (existing) {
       if (isInitialAdmin && existing.role !== 'admin') {
-        const [promoted] = await db
-          .update(users)
-          .set({ email: normalizedEmail || existing.email, role: 'admin' })
-          .where(eq(users.uid, uid))
-          .returning();
-        return promoted;
+        db.prepare('UPDATE users SET email = ?, role = ? WHERE uid = ?').run(
+          normalizedEmail || existing.email,
+          'admin',
+          uid
+        );
+        return {
+          ...existing,
+          email: normalizedEmail || existing.email,
+          role: 'admin',
+        };
       }
       return existing;
     }
 
-    const [user] = await db
-      .insert(users)
-      .values({
-        uid,
-        email: normalizedEmail || `${uid}@firebase.local`,
-        role: isInitialAdmin ? 'admin' : 'user',
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: { email: normalizedEmail || `${uid}@firebase.local` },
-      })
-      .returning();
+    const finalEmail = normalizedEmail || `${uid}@firebase.local`;
+    const role = isInitialAdmin ? 'admin' : 'user';
+    db.prepare(
+      `INSERT INTO users (uid, email, role)
+       VALUES (?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET email = excluded.email`
+    ).run(uid, finalEmail, role);
 
-    return user;
+    const created = db
+      .prepare('SELECT id, uid, email, role, created_at AS createdAt FROM users WHERE uid = ? LIMIT 1')
+      .get(uid) as unknown as DbUserRecord;
+
+    return created;
   } catch (error) {
     throw new Error('Failed to synchronize user account.', { cause: error });
   }
